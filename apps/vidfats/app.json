@@ -5,7 +5,7 @@
   "version": "0.5.4",
   "license": "GPL-3.0-or-later",
   "vendor": "custom",
-  "loggingId": "VF",
+  "loggingId": "VIDF",
   "iconGlyph": "VF",
   "signals": {
     "de.bmw.infotainment.vehicle.Vehicle2": {
