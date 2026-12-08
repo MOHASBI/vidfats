@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "components": [
+    {
+      "id": "vidfats",
+      "kind": "app",
+      "path": "apps/vidfats",
+      "mguHmi": [
+        "ID7"
+      ],
+      "requires": {
+        "vidfats-d": "0.2.0",
+        "mgu-render": "0.6.11",
+        "mgu-inputgate": "1.0.0"
+      },
+      "build": {
+        "python": "kit/tools/build.py",
+        "args": [
+          "{id}"
+        ],
+        "sdk": "oap-sdk",
+        "output": "dist/{id}@{version}.tgz",
+        "shared": [
+          "kit/runtime",
+          "kit/platform",
+          "kit/localization",
+          "kit/tools/build.py",
+          "kit/tools/pack_data.py",
+          "kit/tools/localize.py",
+          "kit/tools/locale-revisions.json",
+          "kit/tools/make_icon.js",
+          "kit/tools/oapgen",
+          "apps/vidfats"
+        ]
+      }
+    },
+    {
+      "id": "vidfats-d",
+      "kind": "tool",
+      "path": "native/vidfats-d"
+    },
+    {
+      "id": "viddec",
+      "kind": "tool",
+      "path": "native/viddec"
+    },
+    {
+      "id": "mgu-render-id7-touch",
+      "kind": "tool",
+      "path": "native/mgu-render-id7-touch",
+      "optional": true,
+      "description": "MGU renderer for ID7 touch display: draws decoded video frames from /dev/shm/mgu-video-vidfats"
+    }
+  ]
+}

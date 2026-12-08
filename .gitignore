@@ -1,0 +1,7 @@
+dist/
+oap-sdk/
+native/vidfats-d/test/work/
+native/vidfats-d/test/*.sock
+native/viddec/build/
+.DS_Store
+.claude/

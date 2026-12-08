@@ -1,0 +1,16 @@
+{
+  "id": "viddec",
+  "kind": "tool",
+  "version": "0.1.0",
+  "license": "GPL-3.0-or-later",
+  "title": "VidFats decoder",
+  "description": "Decodes Annex-B H.264 with the unit's Intel Media SDK and writes I420 frames to /dev/shm/mgu-video-vidfats for mgu-render, paced by the clock vidfats-d sends it.",
+  "mguHmi": ["ID7"],
+  "uninstallable": true,
+  "files": [
+    {"path": "viddec", "from": "prebuilt/viddec", "mode": "0755"}
+  ],
+  "requires": {
+    "mgu-render": "0.6.11"
+  }
+}

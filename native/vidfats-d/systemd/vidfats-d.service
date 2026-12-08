@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=vidfats-d: VidFats daemon (TMDB, HLS fetch, viddec video, MediaPlayer audio, ctl socket for the app)
+RequiresMountsFor=/var/opt
+After=local-fs.target
+
+[Service]
+# root: SOME/IP to the MediaPlayer. Everything that goes to the internet runs as the service's own
+# fetch uid (uids.js), never as root.
+User=root
+# 0711: the fetch uid and BMW's media engine pass through to the title's folder, nobody lists it;
+# state/ (the uids) and log/ are root's.
+ExecStartPre=-/bin/sh -c 'mkdir -p /var/opt/vidfats-d/work /var/opt/vidfats-d/log /var/opt/vidfats-d/state && chmod 0755 /var/opt/vidfats-d && chmod 0711 /var/opt/vidfats-d/work && chmod 0700 /var/opt/vidfats-d/state'
+Environment=VIDFATS_HOME=/var/opt/vidfats-d
+Environment=VIDFATS_QUIET=1
+Environment=VIDDEC=/var/opt/viddec/current/viddec
+ExecStart=/usr/bin/node /var/opt/vidfats-d/current/vfd.js
+# The app must traverse the dir; ctl.sock itself is <app uid>:root 0600 (0660 root:tm_oap_app while the uid is unknown).
+RuntimeDirectory=vidfats-d
+RuntimeDirectoryMode=0755
+# The daemon starts idle and stays active with no app and no SOME/IP yet, so the deploy health check sees it active.
+Restart=on-failure
+# 3 s keeps clear of systemd's 5-starts-in-10-s limit.
+RestartSec=3
+# SIGTERM releases the audio connection, then exits (4 s cap in vfd.js).
+TimeoutStopSec=5
+# 1, not 0: with a pipe core_pattern the kernel still pipes a core at limit 0 and skips only at 1.
+LimitCORE=1
+
+[Install]
+WantedBy=multi-user.target

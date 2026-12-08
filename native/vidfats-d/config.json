@@ -1,0 +1,7 @@
+{
+  "tmdbKey": "",
+  "stream": "",
+  "streamTv": "",
+  "sources": ["vixsrc", "vidnest"],
+  "maxHeight": 1080
+}

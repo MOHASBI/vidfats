@@ -1,0 +1,10 @@
+{
+  "id": "ytd",
+  "kind": "tool",
+  "version": "0.0.0",
+  "optional": true,
+  "title": "YouTube fallback slot",
+  "description": "Not a YouTube client. YouTube on this head unit is RideTube (jap-ridetube-d). VidFats plays the HTTPS stream it is configured with.",
+  "mguHmi": ["ID7"],
+  "files": []
+}

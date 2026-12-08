@@ -1,0 +1,132 @@
+{
+  "id": "vidfats",
+  "title": "VidFats",
+  "description": "Movies in the car: browse TMDB, play the HTTPS stream the vidfats-d service is configured with, or, without one, the one its video sources (VixSRC, VidNest) find by the title's TMDB id. Home, Trending, Top Rated, Genres, Search. Picture via viddec and mgu-render, sound via the car media player when the unit exposes it.",
+  "version": "0.5.4",
+  "license": "GPL-3.0-or-later",
+  "vendor": "custom",
+  "loggingId": "VF",
+  "iconGlyph": "VF",
+  "signals": {
+    "de.bmw.infotainment.vehicle.Vehicle2": {
+      "statusCarSpeed2": "rs"
+    },
+    "de.bmw.infotainment.vehicle.CDS": {
+      "statusBattery2": "rs"
+    },
+    "de.bmw.infotainment.controlelements.SteeringWheelPushButton": {
+      "statusSearchSwitch1": "rs",
+      "_optional": "the steering wheel's next / previous"
+    },
+    "de.bmw.infotainment.controlelements.FrontCCU": {
+      "ccsControlTouchCCU": "w",
+      "_optional": "touch mode on the controller's touchpad while VidFats shows (two fingers scroll)"
+    },
+    "org.genivi.am.commandinterface.CommandControl": {
+      "_instances": "1",
+      "_methods": ["getListMainSinks"],
+      "_broadcasts": ["volumeChanged", "sinkMuteStateChanged"]
+    }
+  },
+  "screens": [
+    {
+      "name": "VIEW",
+      "kind": "canvas",
+      "title": "VidFats",
+      "hmi": false,
+      "fill": true,
+      "bg": "#0f0f0f",
+      "buttons": [
+        ["BTN_PLAY", "Play"],
+        ["BTN_RW", "-10 s"],
+        ["BTN_PP", "+10 s"]
+      ],
+      "rail": {
+        "name": "VIEW",
+        "kind": "canvas",
+        "title": "VidFats",
+        "hmi": false,
+        "fill": true,
+        "bg": "#0f0f0f",
+        "buttons": [
+          ["BTN_HOME", "Home"],
+          ["BTN_TRENDING", "Trending"],
+          ["BTN_TOPRATED", "Top Rated"],
+          ["BTN_GENRES", "Genres"],
+          ["BTN_SEARCH", "Search"]
+        ]
+      },
+      "overlay": {
+        "name": "OVERLAY",
+        "kind": "canvas",
+        "title": "VidFats",
+        "hmi": false,
+        "fill": true,
+        "bg": "#0f0f0f",
+        "buttons": [
+          ["BTN_BACK", "Back"],
+          ["BTN_PLAY_PAUSE", "Play/Pause"],
+          ["BTN_SKIP", "-10 s/+10 s"]
+        ]
+      }
+    },
+    {
+      "name": "MAIN",
+      "kind": "canvas",
+      "title": "VidFats Menu",
+      "hmi": true,
+      "fill": false,
+      "bg": "#1a1a1a",
+      "buttons": [
+        ["BTN_BACK", "Back"],
+        ["BTN_NOW_PLAYING", "Now Playing"],
+        ["BTN_RESULTS", "Results"],
+        ["BTN_HOME", "Home"],
+        ["BTN_TRENDING", "Trending"],
+        ["BTN_TOPRATED", "Top Rated"],
+        ["BTN_GENRES", "Genres"],
+        ["BTN_SEARCH", "Search"],
+        ["BTN_SIGNIN", "TMDB Key"],
+        ["BTN_LOGS", "Send Logs"]
+      ]
+    },
+    {
+      "name": "PLAYER",
+      "kind": "canvas",
+      "title": "VidFats Player",
+      "hmi": false,
+      "fill": true,
+      "bg": "#000000",
+      "buttons": [
+        ["BTN_PLAY_PAUSE", "Play/Pause"],
+        ["BTN_SKIP", "-10 s/+10 s"],
+        ["BTN_LIST", "Back to List"]
+      ]
+    },
+    {
+      "name": "LOGS",
+      "kind": "canvas",
+      "title": "VidFats Logs",
+      "hmi": true,
+      "fill": false,
+      "bg": "#1a1a1a",
+      "buttons": [
+        ["BTN_BACK", "Back"],
+        ["BTN_SEND", "Send"],
+        ["BTN_CANCEL", "Cancel"]
+      ]
+    },
+    {
+      "name": "CLOCK",
+      "kind": "canvas",
+      "title": "VidFats Clock Warning",
+      "hmi": true,
+      "fill": false,
+      "bg": "#1a1a1a",
+      "buttons": [
+        ["BTN_OK", "OK"]
+      ]
+    }
+  ],
+  "settings": []
+}
