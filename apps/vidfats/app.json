@@ -2,7 +2,7 @@
   "id": "vidfats",
   "title": "VidFats",
   "description": "Movies in the car: browse TMDB, play the HTTPS stream the vidfats-d service is configured with, or, without one, the one its video sources (VixSRC, VidNest) find by the title's TMDB id. Home, Trending, Top Rated, Genres, Search. Picture via viddec and mgu-render, sound via the car media player when the unit exposes it.",
-  "version": "0.5.4",
+  "version": "0.6.0",
   "license": "GPL-3.0-or-later",
   "vendor": "custom",
   "loggingId": "VIDF",

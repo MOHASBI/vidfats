@@ -5,3 +5,4 @@ native/vidfats-d/test/*.sock
 native/viddec/build/
 .DS_Store
 .claude/
+context.md

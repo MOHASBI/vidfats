@@ -5,7 +5,10 @@
 //
 //   hlsfetch.js fetch          one JSON on stdin: {url, dir, maxHeight, title, lease}
 //       pulls an HLS stream into dir: video.h264 (Annex-B; .part while running), index.bin (MGYI) and
-//       audio.m4a, and prints one JSON event a line: plan, progress, done | error (then exit 1)
+//       audio.m4a, and prints one JSON event a line: plan, progress, video {ms}, audio_head {ms},
+//       audio_ready, audio_none, done | error (then exit 1). The sound is written as audio.head.m4a
+//       (a complete MP4 of what is fetched) once the play can start on it, and audio.m4a as soon as
+//       the sound is whole - long before the picture, for a separate audio playlist.
 //   hlsfetch.js serve          JSON lines on stdin: {n, op: 'json' | 'thumb', url, w, h, lease}
 //       answers each on stdout: {n, status, body} | {n, w, h, rgba} | {n, error}
 //   hlsfetch.js probe <url>    what the address offers and what would be played; downloads one segment
@@ -39,7 +42,7 @@ function Sink(dir, title) {
     this.vfd = fs.openSync(path.join(dir, 'video.h264.part'), 'w', 0o644);
     this.ifd = fs.openSync(path.join(dir, 'index.bin'), 'w', 0o644);
     this.afd = null;
-    this.mode = 'muxed';      // 'muxed' | 'separate' (the audio is another playlist, read first) | 'none'
+    this.mode = 'muxed';      // 'muxed' | 'separate' (the audio is another playlist, read alongside) | 'none'
     this.head = null;         // {w, h, num, den} once the index header is written
     this.count = 0;
     this.pos = 0;
@@ -49,13 +52,35 @@ function Sink(dir, title) {
     this.ibuf = [];
     this.abuf = [];
     this.audio = { stsd: null, timescale: 0, sizes: [], runs: [], ticks: 0, key: null };
+    this.audioDiskN = 0;     // frames of the sound on audio.raw.part (the last endSegment's flush)
+    this.audioDone = false;  // audio.m4a written
+    this.audioTotalMs = 0;   // audio.m4a's length in ms, once it is written
+    this.headMs = null;      // audio.head.m4a's length in ms, once it is written
     // a stretch of the stream with one clock: its time `ms` on the audio's clock lies at `base` (90 kHz).
     // The audio is the clock the car plays by, so a picture's time is counted from the audio's first frame
     this.era = null;
     this.eras = [];           // 'separate': one per stretch of the audio playlist
     this.eraAt = 0;
     this.audioNew = true;
+    this.audioEnd = false;    // 'separate': the audio playlist is read to its end, or has no sound in it
+    this.eraWaits = [];       // [n, resolve]: the video reader, held until the audio has opened stretch n
 }
+// 'separate': the picture's times are counted on the audio's stretches, so the video reader does not
+// start a stretch before the audio reader has opened it (or is done)
+Sink.prototype.waitEra = function (n) {
+    if (this.mode !== 'separate' || this.eras.length > n || this.audioEnd) return Promise.resolve();
+    return new Promise((r) => this.eraWaits.push([n, r]));
+};
+Sink.prototype.wakeEras = function () {
+    this.eraWaits = this.eraWaits.filter((w) => {
+        if (this.eras.length > w[0] || this.audioEnd) { w[1](); return false; }
+        return true;
+    });
+};
+Sink.prototype.endAudio = function () {
+    this.audioEnd = true;
+    this.wakeEras();
+};
 Sink.prototype.audioMs = function () { return this.audio.timescale ? this.audio.ticks * 1000 / this.audio.timescale : 0; };
 Sink.prototype.onAudio = function (frame, pts, cfg) {
     const a = this.audio;
@@ -67,7 +92,7 @@ Sink.prototype.onAudio = function (frame, pts, cfg) {
         this.afd = fs.openSync(path.join(this.dir, 'audio.raw.part'), 'w', 0o644);
     } else if (key !== a.key) throw unplayable('The sound format changes partway through this stream.');
     if (this.mode === 'separate') {
-        if (this.audioNew) { this.eras.push({ base: pts, ms: this.audioMs() }); this.audioNew = false; }
+        if (this.audioNew) { this.eras.push({ base: pts, ms: this.audioMs() }); this.audioNew = false; this.wakeEras(); }
     } else if (!this.era) this.era = { base: pts, ms: this.audioMs() };
     const dur = cfg.stsd ? cfg.dur : 1024;
     const last = a.runs[a.runs.length - 1];
@@ -144,7 +169,7 @@ Sink.prototype.discontinuity = function (role) {
 };
 // the reader's order: the bytes, then their records, then the count
 Sink.prototype.endSegment = function (final) {
-    if (this.mode === 'separate' && !this.era && this.eras.length) this.era = this.eras[0];
+    if (this.mode === 'separate' && !this.era && this.eras.length) this.era = this.eras[Math.min(this.eraAt, this.eras.length - 1)];
     this.drain(!!final);
     if (this.vbuf.length) {
         fs.writeSync(this.vfd, Buffer.concat(this.vbuf));
@@ -158,24 +183,82 @@ Sink.prototype.endSegment = function (final) {
     if (this.abuf.length) {
         fs.writeSync(this.afd, Buffer.concat(this.abuf));
         this.abuf = [];
+        this.audioDiskN = this.audio.sizes.length;
     }
 };
+
+// the sound's time on disk, in ms (its frames, counted on the stream's own clock)
+Sink.prototype.audioMsOnDisk = function () {
+    const a = this.audio;
+    if (!a.timescale) return 0;
+    let t = 0;
+    let left = this.audioDiskN;
+    for (let i = 0; i < a.runs.length && left > 0; i++) {
+        const c = a.runs[i][0];
+        if (c <= left) { t += c * a.runs[i][1]; left -= c; }
+        else { t += left * a.runs[i][1]; left = 0; }
+    }
+    return Math.floor(t * 1000 / a.timescale);
+};
+
+// the first n frames of the sound, as a table for m4a.write (its runs cut at the frame)
+Sink.prototype.audioPrefix = function (n) {
+    const a = this.audio;
+    const runs = [];
+    let left = n;
+    for (let i = 0; i < a.runs.length && left > 0; i++) {
+        const c = a.runs[i][0], d = a.runs[i][1];
+        if (c <= left) { runs.push([c, d]); left -= c; }
+        else { runs.push([left, d]); left = 0; }
+    }
+    return { timescale: a.timescale, stsd: a.stsd, sizes: a.sizes.slice(0, n), runs: runs };
+};
+
+// audio.head.m4a: a complete MP4 of the sound fetched so far, once it covers needMs. It is the file
+// the car player gets at the start - a finished file, however short, never a file that grows - and
+// the play runs on it while the rest of the sound fetches (the daemon switches to audio.m4a).
+Sink.prototype.maybeHead = function (needMs) {
+    if (this.headMs !== null || this.afd === null || this.audioDiskN < 200) return null;
+    const t = this.audioPrefix(this.audioDiskN);
+    let ms = 0;
+    t.runs.forEach((r) => { ms += r[0] * r[1]; });
+    ms = Math.floor(ms * 1000 / this.audio.timescale);
+    if (ms < needMs) return null;
+    const tmp = path.join(this.dir, 'audio.head.m4a.part');
+    try {
+        const got = m4a.write(path.join(this.dir, 'audio.raw.part'), tmp, t, this.title);
+        fs.renameSync(tmp, path.join(this.dir, 'audio.head.m4a'));
+        this.headMs = got;
+        return got;
+    } catch (e) {
+        try { fs.unlinkSync(tmp); } catch (e2) { /* not there */ }
+        return null;
+    }
+};
+
+// audio.m4a from the frames on disk. The separate audio playlist calls it once its segments are in,
+// so the file is whole long before the picture; the muxed one's finish() does it at the end.
+Sink.prototype.finishAudio = function () {
+    if (this.audioDone || this.afd === null) return 0;
+    this.audioDone = true;
+    fs.closeSync(this.afd);
+    this.afd = null;
+    const raw = path.join(this.dir, 'audio.raw.part'), tmp = path.join(this.dir, 'audio.m4a.part');
+    this.audioTotalMs = m4a.write(raw, tmp, this.audio, this.title);
+    fs.renameSync(tmp, path.join(this.dir, 'audio.m4a'));
+    fs.unlinkSync(raw);
+    return this.audioTotalMs;
+};
+
 Sink.prototype.finish = function () {
     this.endSegment(true);
     fs.closeSync(this.vfd);
     fs.closeSync(this.ifd);
     if (!this.count) throw new Error('the stream had no video frames');
-    let audioMs = 0;
-    if (this.afd !== null) {
-        fs.closeSync(this.afd);
-        const raw = path.join(this.dir, 'audio.raw.part'), tmp = path.join(this.dir, 'audio.m4a.part');
-        audioMs = m4a.write(raw, tmp, this.audio, this.title);
-        fs.renameSync(tmp, path.join(this.dir, 'audio.m4a'));
-        fs.unlinkSync(raw);
-    }
+    if (!this.audioDone) this.finishAudio();
     // last: under its final name the video is complete (viddec's eof)
     fs.renameSync(path.join(this.dir, 'video.h264.part'), path.join(this.dir, 'video.h264'));
-    return { frames: this.count, ms: this.maxMs, audioMs: audioMs, w: this.head.w, h: this.head.h, fps: this.head.num / this.head.den, bytes: this.pos };
+    return { frames: this.count, ms: this.maxMs, audioMs: this.audioTotalMs, w: this.head.w, h: this.head.h, fps: this.head.num / this.head.den, bytes: this.pos };
 };
 
 // ---------------------------------------------------------------- the stream
@@ -209,6 +292,7 @@ function Reader(pl, role, sink, o) {
     this.demux = null;
     this.kind = null;
     this.map = null;
+    this.sawNoAudio = false;   // the demux has seen this stream's track list: no audio track in it
     const wantAudio = role === 'audio' || sink.mode !== 'separate';
     this.h = {
         video: (au, pts, key) => { if (role === 'video') sink.onVideo(au, pts, key); },
@@ -240,7 +324,9 @@ Reader.prototype.load = async function (seg) {
     return data;
 };
 Reader.prototype.segment = async function (data, seg, i) {
-    if (seg.discontinuity && i > 0) {
+    const breaks = seg.discontinuity && i > 0;
+    if (this.role === 'video') await this.sink.waitEra(breaks ? this.sink.eraAt + 1 : this.sink.eraAt);
+    if (breaks) {
         if (this.demux) this.demux.flush();
         this.sink.discontinuity(this.role);
         this.demux = null;
@@ -263,6 +349,10 @@ Reader.prototype.segment = async function (data, seg, i) {
     this.demux.push(data);
     this.demux.flush();
     if (this.role === 'video' && this.sink.mode === 'muxed' && this.demux.hasAudio === false) this.sink.mode = 'none';
+    // the demux has seen the track list (the PMT, the init segment): no audio track in it, so the
+    // play can start without a sound file and the daemon says the stream is soundless
+    if (this.opts.audio && this.demux.hasAudio === false) this.sawNoAudio = true;
+    if (this.role === 'audio' && this.sawNoAudio) this.sink.endAudio();
     this.sink.endSegment(false);
 };
 Reader.prototype.run = async function (limit, onDone) {
@@ -331,9 +421,50 @@ async function fetchStream(q, emit) {
         const pct = Math.min(99, Math.floor(100 * done / total));
         if (pct !== said) { said = pct; emit({ ev: 'progress', pct: pct, ms: sink.maxMs, bytes: sink.pos }); }
     };
-    if (audio) await new Reader(audio, 'audio', sink, { lookup: lookup }).run(q.limit, tick);
-    await new Reader(video, 'video', sink, { lookup: lookup }).run(q.limit, tick);
+    // The sound's head file (RideTube's rule): a complete MP4 of at least the first minute of the
+    // sound, and of 1.5x the estimated time the rest of it takes to fetch - so the player is almost
+    // never waiting at the head's end. The play starts on it, the rest of the sound fetches on, and
+    // the daemon switches to audio.m4a when it is whole.
+    const t0 = Date.now();
+    const totalAudioMs = Math.round((audio ? audio.duration : video.duration) * 1000);
+    const headNeed = () => {
+        const disk = sink.audioMsOnDisk();
+        if (disk <= 0 || totalAudioMs <= 0) return null;
+        if (disk >= totalAudioMs * 0.99) return null;    // nearly whole: audio.m4a, no head
+        const rate = disk / Math.max((Date.now() - t0) / 1000, 0.1);    // stream ms per wall second
+        const est = (totalAudioMs - disk) / rate;                          // wall ms the rest takes
+        return Math.max(60000, Math.round(1.5 * est));
+    };
+    const vR = new Reader(video, 'video', sink, { lookup: lookup });
+    const aR = audio ? new Reader(audio, 'audio', sink, { lookup: lookup }) : null;
+    let saidNoAudio = false, fullSaid = false;
+    // what the daemon gets after every segment: how much picture is on disk, the sound head as it
+    // grows ready, the sound whole or absent
+    const onSeg = (r) => (seg) => {
+        tick();
+        if (r === vR) emit({ ev: 'video', ms: sink.maxMs });
+        if (!saidNoAudio && sink.audio.sizes.length === 0 && (aR ? aR : vR).sawNoAudio) {
+            saidNoAudio = true;
+            emit({ ev: 'audio_none' });
+        }
+        if (sink.headMs === null && sink.afd !== null) {
+            const need = headNeed();
+            if (need !== null) {
+                const ms = sink.maybeHead(need);
+                if (ms) emit({ ev: 'audio_head', ms: ms });
+            }
+        }
+    };
+    // a separate audio playlist fetches alongside the picture, and its m4a is whole the moment it is
+    // fetched (on a long title, long before the picture is)
+    const audioP = aR ? aR.run(q.limit, onSeg(aR)).then(() => {
+        sink.endAudio();
+        if (sink.finishAudio() > 0) { fullSaid = true; emit({ ev: 'audio_ready' }); }
+    }) : Promise.resolve();
+    const videoP = vR.run(q.limit, onSeg(vR));
+    await Promise.all([audioP, videoP]);
     const out = sink.finish();
+    if (!fullSaid && out.audioMs > 0) emit({ ev: 'audio_ready' });
     emit(Object.assign({ ev: 'done', audio: out.audioMs > 0 }, out));
     return out;
 }

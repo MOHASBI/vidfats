@@ -75,6 +75,7 @@ function parseMaster(text, base) {
             out.audio.push({
                 group: a['GROUP-ID'] || '', name: a.NAME || '', lang: a.LANGUAGE || '',
                 def: a.DEFAULT === 'YES', auto: a.AUTOSELECT === 'YES',
+                codec: codecs(a.CODECS).audio,
                 url: a.URI ? resolve(a.URI, base) : null
             });
         } else if (l.indexOf('#EXT-X-STREAM-INF:') === 0) {
@@ -171,9 +172,17 @@ function choose(master, maxHeight) {
     const v = fit[0];
     let audio = null;
     if (v.audio) {
+        // the group's AAC rendition, if it has one: the DEFAULT is often the Dolby one, and the car
+        // has no path for that
         const group = master.audio.filter((a) => a.group === v.audio);
-        const pick = group.filter((a) => a.def)[0] || group.filter((a) => a.auto)[0] || group[0];
-        if (pick && pick.url) audio = pick;
+        const withUrl = group.filter((a) => a.url);
+        const aac = withUrl.filter((a) => a.codec === 'aac');
+        const pool = aac.length ? aac : withUrl;
+        const pick = pool.filter((a) => a.def)[0] || pool.filter((a) => a.auto)[0] || pool[0];
+        if (pick) audio = pick;
+        else if (withUrl.length && withUrl.every((a) => a.codec && a.codec !== 'aac')) {
+            throw unplayable('This title\'s sound is ' + NAMES[withUrl[0].codec] + '. VidFats plays AAC only.');
+        }
     }
     return { variant: v, audio: audio };
 }

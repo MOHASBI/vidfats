@@ -33,7 +33,7 @@ mgu.run({
         let status = 'Connecting to vidfats-d...';
         let connected = false;
         let hello = null;
-        let play = { state: 'idle', pct: 0, id: null, title: '', elapsed: 0, total: 0, error: null };
+        let play = { state: 'idle', pct: 0, id: null, title: '', elapsed: 0, total: 0, error: null, buffering: false };
         let focus = 0;
         let dirty = true;
         let videoIno = null;
@@ -145,11 +145,13 @@ mgu.run({
             }
             if (m.ev === 'state') {
                 play.state = m.state; play.pct = m.pct || 0; play.id = m.id; play.title = m.title || play.title;
+                play.buffering = m.state === 'playing' ? !!m.buffering : false;
                 if (m.state === 'error') play.error = m.msg || play.error;
                 if (m.state === 'preparing' || m.state === 'playing' || m.state === 'paused') mode = 'player';
                 changed();
     return;
   }
+            if (m.ev === 'progress') { play.pct = m.pct || 0; dirty = true; return; }   // the fetch behind the play
             if (m.ev === 'time') { play.elapsed = m.elapsed || 0; play.total = m.total || 0; dirty = true; return; }
             if (m.ev === 'ready') changed();
         });
@@ -383,16 +385,21 @@ mgu.run({
                 return;
             }
             if (mode === 'player') {
-                if (cv.place && videoOn) cv.video(VID, 0, 0, cv.place.w, cv.place.h, 0);
-                else {
+                if (cv.place && videoOn) {
+                    cv.video(VID, 0, 0, cv.place.w, cv.place.h, 0);
+                    if (play.buffering) cv.text('Buffering the stream...', 150, 210, 24, '#ffcc66', { literal: true });
+                } else {
                     cv.text(play.title || 'Player', 150, 160, 32, '#ffffff', { literal: true, font: 'bold' });
                     let line = 'Starting the picture...';
                     if (play.state === 'preparing') line = 'Preparing ' + (play.pct || 0) + '%';
                     else if (play.state === 'error') line = play.error || 'Playback failed';
+                    else if (play.buffering) line = 'Buffering the stream...';
                     else if (!videoOn) line = 'Picture needs mgu-render. Sound still follows the service.';
                     cv.text(line, 150, 210, 24, '#dddddd', { literal: true });
                 }
-                cv.text(clock(play.elapsed) + (play.total ? ' / ' + clock(play.total) : ''), 150, 480, 22, '#ffffff', { literal: true });
+                // the rest of the title still downloads behind the play
+                const loading = (play.state === 'playing' || play.state === 'paused') && play.pct < 100 ? '   Downloaded ' + play.pct + '%' : '';
+                cv.text(clock(play.elapsed) + (play.total ? ' / ' + clock(play.total) : '') + loading, 150, 480, 22, '#ffffff', { literal: true });
                 if (cv.own) {
                     cv.target(150, 420, 160, 48, () => ctl.send({ cmd: play.state === 'playing' ? 'pause' : 'resume' }), 'pp');
                     cv.target(330, 420, 120, 48, () => ctl.send({ cmd: 'seek', ms: Math.max(0, play.elapsed - 10000) }), 'rw');

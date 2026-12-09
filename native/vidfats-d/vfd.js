@@ -13,12 +13,14 @@ const os = require('os');
 const path = require('path');
 const cp = require('child_process');
 const { Tmdb, posterUrl, THUMB_W, THUMB_H, KEY_RE } = require('./tmdb');
-const { Audio, monoMs } = require('./audio');
+const { Audio, monoMs, IFACES } = require('./audio');
 const uids = require('./uids');
 const sources = require('./sources');
 
-const VERSION = '0.2.1';   // component.json's
+const VERSION = '0.3.0';   // component.json's
 const ID_RE = /^[0-9]{1,10}$/;
+const START_MS = 6000;    // picture fetched ahead before playback starts (the buffering pause covers a slow link)
+const HEAD_MARGIN = 1500; // a seek this close to the head's end joins the wait for audio.m4a
 const TYPE_RE = /^(movie|tv)$/;
 const RECT_RE = /^[0-9]{2,4}x[0-9]{2,4}$/;
 const SEASON_RE = /^[0-9]{1,3}$/, EPISODE_RE = /^[0-9]{1,4}$/;
@@ -120,7 +122,10 @@ function Daemon(opts) {
     this.request = (url) => this.ask({ op: 'json', url: url });
     this.tmdb = new Tmdb(this.cfg.tmdbKey, this.request, o.tmdbApi);
     this.keyBusy = false;
-    this.audio = new Audio((m) => this.log(m));
+    this.audio = new Audio((m) => this.log(m), { stateDir: o.stateDir });
+    this.audio.onTick = (el, total) => this.onAudioTick(el, total);
+    this.audio.onState = (v) => this.onPlayerState(v);
+    this.audio.onError = (v) => this.onAudioError(v);
     this.clients = [];
     this.fetchUid = null;
     this.srv = null;          // the helper that answers TMDB requests, kept running
@@ -141,6 +146,27 @@ function Daemon(opts) {
     this.pct = 0;
     this.error = null;
     this.play_ = path.join(o.workDir, 'play');
+    // one title under way (RideTube's prefix rule: a few seconds of picture and a short complete
+    // sound file start the play, the fetch goes on, the buffering pause covers the slow link)
+    this.playGen = 0;
+    this.playDir = null;
+    this.playRect = '1920x1080';
+    this._what = '';
+    this.started = false;
+    this.fetchedMs = 0;        // picture on disk, in pts ms (Infinity: the fetch is over)
+    this.headMs = null;        // audio.head.m4a's length in ms (playing it until audio.m4a is whole)
+    this.fullAudio = false;    // audio.m4a complete
+    this.noAudio = false;      // the stream has no AAC: the play goes on soundless, the log names it
+    this.headWait = false;     // past the head: player and viddec stopped, buffering until audio.m4a
+    this.switching = false;    // head -> full under way
+    this.sawPlay = false;      // the player played since the last stop we know of
+    this.buffering = false;    // held for the fetch, or in the head wait
+    this.held = false;         // short of picture: the sound and viddec paused until more is in
+    this.playerStopped = false; // the car player stopped on its own mid-file: the resume plays the file again
+    this.decKnew = 0;          // the picture fetched when this viddec started (it knows that much of the index)
+    this.decBehind = false;    // viddec was sent past the picture fetched: a new one there once it is in
+    this.underruns = [];       // the recoveries of the last minute (onAudioError)
+    this.settle = null;        // {ms, until}: a file restart's stale times are held at ms until then
 }
 
 Daemon.prototype.log = function (m) {
@@ -160,7 +186,8 @@ Daemon.prototype.broadcast = function (msg) {
 
 Daemon.prototype.setState = function (state, extra) {
     this.state = state;
-    const msg = Object.assign({ ev: 'state', state: state, pct: this.pct, id: this.id, title: this.title }, extra || {});
+    const msg = Object.assign({ ev: 'state', state: state, pct: this.pct, id: this.id, title: this.title,
+        buffering: state === 'playing' ? !!this.buffering : false }, extra || {});
     if (state === 'error') msg.msg = this.error;
     this.broadcast(msg);
 };
@@ -398,8 +425,18 @@ Daemon.prototype._newPlay = function () {
     return this.play_;
 };
 
-Daemon.prototype.stop = function () {
+Daemon.prototype.stop = function (reason) {
     this.gen++;
+    this.sawPlay = false;
+    this.headWait = false;
+    this.switching = false;
+    this.headMs = null;
+    this.buffering = false;
+    this.held = false;
+    this.playerStopped = false;
+    this.decBehind = false;
+    this.settle = null;
+    this.audio.tickWaiter = null;
     this._killFetch();
     this._killDec();
     this.audio.stop().catch(() => {});
@@ -407,39 +444,358 @@ Daemon.prototype.stop = function () {
     this.pct = 0;
     this.id = null;
     this.error = null;
-    this.setState('idle');
+    this.setState(reason === 'ended' ? 'ended' : 'idle');
     return Promise.resolve();
+};
+
+Daemon.prototype.toDec = function (line) {
+    if (this.dec) { try { this.dec.stdin.write(line + '\n'); } catch (e) { /* closed */ } }
+};
+
+Daemon.prototype._failPlay = function (m) {
+    if (this.gen !== this.playGen) return;
+    this._killFetch();
+    this.error = m;
+    this.log('play ' + this._what + ': ' + m);
+    this.setState('error');
+};
+
+// connect + playFile, tried once more after a release: BMW can refuse a route just after a disconnect
+Daemon.prototype.startAudio = async function (file) {
+    try {
+        return await this.audio.play(file);
+    } catch (e) {
+        this.log('play ' + this._what + ': audio start ' + e.message + ', again in 1000 ms');
+        await this.audio.stop().catch(() => {});
+        await new Promise((r) => setTimeout(r, 1000));
+        return this.audio.play(file);
+    }
+};
+
+// the start rule (RideTube's): the sound is ready when audio.m4a is whole, the head file exists, or
+// the stream has no AAC; the picture when START_MS of it is on disk or the fetch is over.
+Daemon.prototype.checkGate = function () {
+    if (this.started || this.state !== 'preparing' || this.gen !== this.playGen) return;
+    if (!(this.fullAudio || this.headMs !== null || this.noAudio)) return;
+    if (this.fetchedMs < START_MS) return;
+    this.started = true;
+    const dir = this.playDir, rect = this.playRect, gen = this.playGen;
+    const file = this.noAudio ? null : (this.fullAudio ? path.join(dir, 'audio.m4a') : path.join(dir, 'audio.head.m4a'));
+    this.log('play ' + this._what + ': playing with ' + (file ? path.basename(file) : 'no sound') + ', ' +
+        (this.fetchedMs === Infinity ? 'all of' : Math.round(this.fetchedMs / 1000) + ' s of') + ' the picture fetched');
+    this.startAudio(file).then(() => {
+        if (gen !== this.gen) return;
+        this._spawnDec(dir, rect);
+        this.setState('playing');
+        this.checkBuffering();
+    }).catch((e) => this._failPlay(e.message));
+};
+
+// where the play is now: the player's last time, run on to now unless the sound is held
+Daemon.prototype.position = function () {
+    const s = this.audio.sample();
+    return s.paused || this.headWait ? s.elapsed : s.elapsed + Math.max(0, monoMs() - s.mono);
+};
+Daemon.prototype.shortOfPicture = function () {
+    return this.fetch !== null && this.position() + 1000 > this.fetchedMs;
+};
+
+// Playing ahead of the picture fetched so far, while the fetcher still writes it: the sound and the
+// picture are held (`held`) until START_MS more of it is in or the fetch is over, so the sound never
+// runs on over a frozen picture. The head wait is the other buffering.
+Daemon.prototype.checkBuffering = function () {
+    if (this.state === 'playing' && !this.headWait && !this.switching) {
+        const at = this.position();
+        if (!this.held && this.shortOfPicture()) {
+            this.held = true;
+            this.log('play ' + this._what + ': short of picture at ' + at + ' ms (' + this.fetchedMs + ' fetched), holding');
+            this.audio.pause();
+            this.toDec('pause');
+        } else if (this.held && (this.fetch === null || this.fetchedMs >= at + START_MS)) {
+            this.held = false;
+            this.log('play ' + this._what + ': ' + (this.fetch === null ? 'the fetch is over' : this.fetchedMs + ' ms fetched') + ', going on at ' + at + ' ms');
+            this.goOn();
+        }
+    }
+    if (this.decBehind && this.dec && this.state === 'playing' && !this.headWait) {
+        const at = this.position();
+        if (at + 1000 < this.fetchedMs) {
+            this.log('play ' + this._what + ': ' + this.fetchedMs + ' ms fetched, past the seek: viddec again at ' + at);
+            this._restartDec(at);
+        }
+    }
+    const b = this.state === 'playing' && (this.headWait || this.held);
+    if (b !== this.buffering) {
+        this.buffering = b;
+        if (this.state === 'playing') this.setState('playing');
+    }
+};
+
+// the sound and the picture on again after a pause or a hold; on the head with audio.m4a whole, that
+// is the switch to it
+Daemon.prototype.goOn = function () {
+    if (this.playerStopped) {
+        this.playerStopped = false;
+        this.replayAt('the player stopped', this.playDir, this.position()).catch((e) => this.log(e.message));
+        return;
+    }
+    if (this.headMs !== null && this.fullAudio) {
+        this.switchToFull().catch((e) => this.log('audio switch: ' + e.message));
+        return;
+    }
+    this.audio.resume();
+    this.toDec('resume');
+};
+
+// every time the car player reports (audio.js): a file restart's stale times (from 0) are held at the
+// switch's place until it is ours, and a file restart wakes the waiter of its first tick
+Daemon.prototype.onAudioTick = function (elapsed, total) {
+    const st = this.settle;
+    if (st && elapsed < st.ms && Date.now() < st.until) {
+        this.audio.elapsed = st.ms;
+        this.audio.anchorMono = monoMs();
+        return;
+    }
+    if (st && Date.now() >= st.until) this.settle = null;
+};
+
+Daemon.prototype.onPlayerState = function (v) {
+    if (!this.started || this.gen !== this.playGen) return;
+    if (this.state === 'idle' || this.state === 'error' || this.state === 'preparing') return;
+    if (v === 'PLAYER_STATE_PLAY') { this.sawPlay = true; return; }
+    if (v !== 'PLAYER_STATE_STOP' || this.switching || !this.sawPlay) return;
+    this.sawPlay = false;
+    const s = this.audio.sample();
+    if (this.headMs !== null && !this.fullAudio) {
+        // the head file ran out before audio.m4a: wait for it, never `ended`
+        this.waitFull(s.elapsed);
+        return;
+    }
+    const total = this.totalMs || s.total;
+    if (!total || total - s.elapsed < 4000) {
+        this.log('play ' + this._what + ': the sound ended');
+        this.stop('ended');
+        return;
+    }
+    // a stop we did not ask for, mid-file: hold as paused; the resume starts the file again there
+    this.log('play ' + this._what + ': the player stopped at ' + s.elapsed + ' ms, held as paused');
+    this.held = false;
+    this.playerStopped = true;
+    this.audio._note(s.elapsed, this.audio.total);
+    this.audio.paused = true;
+    this.toDec('pause');
+    this.setState('paused');
+};
+
+// the car player ran dry: ITEM_BUFFER_UNDERRUN (its own error event), not the end. On the head before
+// audio.m4a: wait for it. Mid a switch: the same stall, ignored. Else the player again at the clock
+// after a short wait, three times in a rolling minute, then an error.
+Daemon.prototype.onAudioError = function (v) {
+    if (!this.started || this.gen !== this.playGen || this.state !== 'playing') return;
+    const msg = 'playback error ' + JSON.stringify(v);
+    if (!/UNDERRUN/.test(msg)) { this.log('play ' + this._what + ': ' + msg); return; }
+    if (this.switching || this.headWait || this.audio.paused || this.settle) {
+        this.log('play ' + this._what + ': underrun mid a switch, ignored');
+        return;
+    }
+    const s = this.audio.sample();
+    if (this.headMs !== null && !this.fullAudio) {
+        this.log('play ' + this._what + ': underrun on the sound head at ' + s.elapsed + ' ms, waiting for audio.m4a');
+        this.waitFull(s.elapsed);
+        return;
+    }
+    const now = Date.now(), gen = this.gen;
+    this.underruns = this.underruns.filter((t) => now - t < 60000);
+    if (this.underruns.length >= 3) {
+        this._failPlay('The car player ran out of sound ' + this.underruns.length + ' times in a minute');
+        return;
+    }
+    this.underruns.push(now);
+    this.log('play ' + this._what + ': the player ran out of sound at ' + s.elapsed + ' ms, again in 500 ms');
+    setTimeout(() => {
+        if (gen !== this.gen || this.state !== 'playing') return;
+        this.replayAt('underrun recovery', this.playDir, this.audio.sample().elapsed).catch((e) => this.log(e.message));
+    }, 500);
+};
+
+// past the head before audio.m4a: stop the player and viddec at ms, buffering until the switch
+Daemon.prototype.waitFull = function (ms) {
+    if (this.headWait || this.headMs === null) return;
+    this.log('play ' + this._what + ': past the sound head at ' + ms + ' ms, waiting for audio.m4a');
+    this.headWait = true;
+    this.held = false;
+    this.audio._note(ms, this.audio.total);
+    this.toDec('pause');
+    this.sawPlay = false;
+    this.checkBuffering();
+    this.audio.button('STOP');
+};
+
+// audio.m4a is whole. On the head: switch now; paused or held: the going on switches (goOn);
+// preparing: the gate picks it; a play started soundless (the first segments said no AAC): the sound
+// starts now
+Daemon.prototype.onFullAudio = function () {
+    this.fullAudio = true;
+    if (this.started) {
+        if (this.noAudio) { this.noAudio = false; return this.attachSound(path.join(this.playDir, 'audio.m4a')); }
+        if (this.state === 'playing' && !this.held && this.headMs !== null && !this.switching) this.switchToFull().catch((e) => this.log('audio switch: ' + e.message));
+        return;
+    }
+    this.checkGate();
+};
+
+// the stream turned out to have sound after all (its first segments said none): it starts now, from
+// where the play already is
+Daemon.prototype.attachSound = function (file) {
+    const gen = this.playGen;
+    const at = this.position();
+    this.log('play ' + this._what + ': sound found after the start, the player takes it at ' + Math.round(at / 1000) + ' s');
+    return this.startAudio(file).then(() => {
+        if (gen !== this.gen) return;
+        this.audio.seek(at);
+        if (this.held || this.state === 'paused') this.audio.pause();
+    }).catch((e) => this._failPlay(e.message));
+};
+
+// the full file on the player, then the clock where it is. While the head still plays: playFile on the
+// live connection (replay). Stopped (the head wait) or paused: the player ignores playFile on its own -
+// a fresh connection, as a new video starts, and its first tick before the setTime (a setTime before
+// it is lost).
+Daemon.prototype.switchToFull = async function () {
+    if (this.headMs === null) return;
+    const dir = this.playDir, gen = this.gen;
+    const at = this.position();
+    if (this.headWait || this.audio.paused) {
+        this.log('play ' + this._what + ': sound head -> full at ' + at + ' ms (' + (this.headWait ? 'waiting' : 'paused') + ')');
+        this.headWait = false;
+        this.headMs = null;
+        await this.replayAt('audio switch', dir, at);
+        this._rmHead();
+        return;
+    }
+    this.switching = true;
+    this.sawPlay = false;
+    this.settle = { ms: at, until: Date.now() + 4000 };
+    this.log('play ' + this._what + ': sound head -> full at ' + at + ' ms');
+    try {
+        await this.audio.replay(path.join(dir, 'audio.m4a'));
+        if (gen !== this.gen) return;
+        this.headMs = null;
+        await this.audio.seek(at);
+        this._rmHead();
+        this.checkBuffering();
+    } catch (e) {
+        if (gen === this.gen) this._failPlay('audio switch: ' + e.message);
+    } finally {
+        if (gen === this.gen) this.switching = false;
+    }
+};
+
+// the file again at at, on a fresh connection: release, playFile(audio.m4a), the first tick, setTime(at)
+Daemon.prototype.replayAt = async function (why, dir, at) {
+    const gen = this.gen;
+    this.sawPlay = false;
+    this.switching = true;
+    this.settle = { ms: at, until: Date.now() + 4000 };
+    this.decSeek(at);
+    try {
+        await this.audio.stop();
+        if (gen !== this.gen) return;
+        await this.startAudio(path.join(dir, 'audio.m4a'));
+        if (gen !== this.gen) return;
+        if (this.headMs !== null) { this.headMs = null; this._rmHead(); }
+        if (this.audio.mode === 'car') await new Promise((r) => { this.audio.tickWaiter = r; setTimeout(r, 3000); });
+        this.audio.tickWaiter = null;
+        if (gen !== this.gen) return;
+        await this.audio.seek(at);
+        if (gen !== this.gen) return;
+        this.switching = false;
+        // paused meanwhile, or the picture is short at the new place: the sound waits there too
+        if (this.state !== 'playing' || this.shortOfPicture()) {
+            this.audio.pause();
+            if (this.state === 'playing') this.held = true;
+        } else this.toDec('resume');
+        this.checkBuffering();
+    } catch (e) {
+        if (gen === this.gen) this._failPlay(why + ': ' + e.message);
+    } finally {
+        if (gen === this.gen) this.switching = false;
+    }
+};
+
+Daemon.prototype._rmHead = function () {
+    if (this.playDir) {
+        try { fs.unlinkSync(path.join(this.playDir, 'audio.head.m4a')); } catch (e) { /* the player keeps reading it a moment, or it is gone */ }
+    }
 };
 
 Daemon.prototype.pause = function () {
     if (this.state !== 'playing') return;
+    this.held = false;
+    if (this.headWait) { this.setState('paused'); return; }   // the player is already stopped
     this.audio.pause();
-    if (this.dec) { try { this.dec.stdin.write('pause\n'); } catch (e) { /* closed */ } }
+    this.toDec('pause');
     this.setState('paused');
 };
 
 Daemon.prototype.resume = function () {
     if (this.state !== 'paused') return;
-    this.audio.resume();
-    if (this.dec) { try { this.dec.stdin.write('resume\n'); } catch (e) { /* closed */ } }
     this.setState('playing');
+    // still waiting for audio.m4a (the player is stopped), or still short of picture: held from here
+    if (this.headWait) return this.checkBuffering();
+    if (this.shortOfPicture()) this.held = true;
+    else this.goOn();
+    this.checkBuffering();
+    return undefined;
 };
 
 Daemon.prototype.seek = function (ms) {
     if (this.state !== 'playing' && this.state !== 'paused') return;
-    const total = this.audio.total || this.totalMs || 0;
+    const total = this.totalMs || this.audio.total || 0;
     let at = Math.max(0, Math.round(Number(ms) || 0));
     if (total) at = Math.min(at, Math.max(0, total - 1000));
-    this.audio.seek(at);
-    if (this.dec) { try { this.dec.stdin.write('seek ' + at + '\n'); } catch (e) { /* closed */ } }
+    this.audio._note(at, this.audio.total || total);
     this.broadcast({ ev: 'time', elapsed: at, total: total });
+    if (this.headWait) return this.checkBuffering();   // the switch replays the full file at the new place
+    this.decSeek(at);
+    // on the head: past its end, the wait for audio.m4a; audio.m4a already whole (a pause or a hold
+    // put the switch off): the going on plays it from here
+    if (this.headMs !== null && !this.fullAudio && at > this.headMs - HEAD_MARGIN) this.waitFull(at);
+    else if (this.headMs === null || !this.fullAudio) this.audio.seek(at);
+    this.checkBuffering();
+    return undefined;
 };
 
-Daemon.prototype._spawnDec = function (dir, rect) {
+// viddec reads its index again only when it runs out of frames, and a seek past what it knew at its
+// start decodes up to the target unseen (RideTube's ytdec, the same code: ~100 s of a frozen picture on
+// the car). So past that: a new viddec there; past the picture fetched: the seek now, and a new viddec
+// at the clock once the picture is in (checkBuffering).
+Daemon.prototype.decSeek = function (at) {
+    if (!this.dec) return;
+    if (at + 1000 < this.decKnew) { this.toDec('seek ' + at); return; }
+    if (at + 1000 < this.fetchedMs) { this._restartDec(at); return; }
+    this.decBehind = true;
+    this.toDec('seek ' + at);
+};
+
+Daemon.prototype._restartDec = function (at) {
+    this._killDec();
+    try { this._spawnDec(this.playDir, this.playRect, at); } catch (e) { this._failPlay(e.message); }
+};
+
+Daemon.prototype._spawnDec = function (dir, rect, seekMs) {
     const bin = this.opts.viddec;
     if (!fs.existsSync(bin)) throw new Error('The video decoder is not installed (' + bin + ')');
     const dec = cp.spawn(bin, ['--dir', dir, '--rect', rect], { stdio: ['pipe', 'pipe', 'pipe'] });
     dec.stdin.on('error', () => {});
+    this.decKnew = this.fetchedMs;
+    this.decBehind = seekMs !== undefined && seekMs + 1000 >= this.fetchedMs;
+    if (seekMs !== undefined) {
+        try { dec.stdin.write('seek ' + seekMs + '\n'); } catch (e) { /* closed */ }
+    }
+    if (this.state === 'paused' || this.held || this.headWait) {
+        try { dec.stdin.write('pause\n'); } catch (e) { /* closed */ }
+    }
     onLines(dec.stdout, (line) => {
         let ev = null;
         try { ev = JSON.parse(line); } catch (e) { return; }
@@ -461,7 +817,8 @@ Daemon.prototype._spawnDec = function (dir, rect) {
         if (this.dec !== dec || this.audio.paused || this.state !== 'playing') return;
         const s = this.audio.sample();
         try { dec.stdin.write('clock ' + s.elapsed + ' ' + s.mono + '\n'); } catch (e) { /* closed */ }
-        this.broadcast({ ev: 'time', elapsed: s.elapsed + Math.max(0, monoMs() - s.mono), total: s.total || this.totalMs || 0 });
+        this.broadcast({ ev: 'time', elapsed: this.position(), total: this.totalMs || s.total || 0 });
+        this.checkBuffering();
     }, 200);
 };
 
@@ -491,6 +848,25 @@ Daemon.prototype.play = function (msg) {
     this.pct = 0;
     this.error = null;
     this.totalMs = 0;
+    this.playGen = gen;
+    this._what = what;
+    this.playRect = rect;
+    this.started = false;
+    this.fetchedMs = 0;
+    this.headMs = null;
+    this.fullAudio = false;
+    this.noAudio = false;
+    this.headWait = false;
+    this.switching = false;
+    this.sawPlay = false;
+    this.buffering = false;
+    this.held = false;
+    this.playerStopped = false;
+    this.decKnew = 0;
+    this.decBehind = false;
+    this.underruns = [];
+    this.settle = null;
+    this.audio.tickWaiter = null;
     this.setState('preparing');
     const fail = (m) => {
         if (gen !== this.gen) return;
@@ -505,6 +881,7 @@ Daemon.prototype.play = function (msg) {
         child = this.spawnHelper('fetch');
     } catch (e) { return fail(e.message); }
     this.fetch = child;
+    this.playDir = dir;
     let ended = false;
     child.stdin.on('error', () => {});
     child.stderr.on('data', (d) => this.log('fetch: ' + String(d).trim().slice(0, 300)));
@@ -518,28 +895,52 @@ Daemon.prototype.play = function (msg) {
             this.log('play ' + what + ': ' + (ev.w ? ev.w + 'x' + ev.h + ' ' : '') + (ev.kbps ? ev.kbps + ' kbit/s ' : '') + ev.seconds + ' s, ' + ev.segments + ' segments, audio ' + ev.audio);
         } else if (ev.ev === 'progress') {
             this.pct = ev.pct;
-            this.broadcast({ ev: 'state', state: 'preparing', pct: ev.pct, id: id, title: this.title });
+            // once the play is on, the fetch goes on behind it: its progress, not a state
+            if (this.state === 'preparing') this.broadcast({ ev: 'state', state: 'preparing', pct: ev.pct, id: id, title: this.title });
+            else this.broadcast({ ev: 'progress', pct: ev.pct });
         } else if (ev.ev === 'source') {
             this.log('play ' + what + ': ' + ev.name + (ev.error ? ' said ' + ev.error : ' has the video'));
+        } else if (ev.ev === 'video') {
+            this.fetchedMs = Number(ev.ms) || 0;
+            this.checkGate();
+            this.checkBuffering();
+        } else if (ev.ev === 'audio_head') {
+            this.headMs = Number(ev.ms) || 0;
+            this.log('play ' + what + ': sound head ' + Math.round(this.headMs / 1000) + ' s, the rest of the sound fetches on');
+            if (this.started && this.noAudio) this.attachSound(path.join(dir, 'audio.head.m4a'));
+            else this.checkGate();
+        } else if (ev.ev === 'audio_ready') {
+            this.onFullAudio();
+        } else if (ev.ev === 'audio_none') {
+            this.noAudio = true;
+            this.log('play ' + what + ': no AAC sound in the stream, it plays without sound');
+            this.checkGate();
         } else if (ev.ev === 'error') {
             ended = true;
             fail(String(ev.msg || 'The stream could not be fetched'));
         } else if (ev.ev === 'done') {
             ended = true;
             this.fetch = null;
+            this.fetchedMs = Infinity;
             this.pct = 100;
+            if (this.state !== 'preparing') this.broadcast({ ev: 'progress', pct: 100 });
             this.log('play ' + what + ': fetched, ' + ev.frames + ' frames ' + ev.w + 'x' + ev.h + ', ' + Math.round(ev.bytes / 1048576) + ' MiB' + (ev.audio ? '' : ', no sound'));
-            const audio = path.join(dir, 'audio.m4a');
-            this.audio.play(ev.audio && fs.existsSync(audio) ? audio : null).then(() => {
-                if (gen !== this.gen) return;
-                this._spawnDec(dir, rect);
-                this.setState('playing');
-            }).catch((e) => fail(e.message));
+            if (!ev.audio) this.noAudio = true;   // not seen earlier (a container with no AAC frames)
+            this.checkGate();
+            this.checkBuffering();
         }
     });
     child.on('exit', (code, sig) => {
         if (this.fetch === child) this.fetch = null;
-        if (!ended) fail('The fetch stopped (' + (sig || 'exit ' + code) + ')');
+        if (!ended) {
+            // playing the head: the rest of the sound is not coming; playing the full file: the picture
+            // freezes at what was fetched, and the log says the stream stopped
+            if (this.started && !this.fullAudio && !this.noAudio) fail('The stream stopped before its sound was complete');
+            else if (this.started) {
+                this.log('play ' + what + ': the fetch stopped (' + (sig || 'exit ' + code) + '), playing on with what was fetched');
+                if (gen === this.gen) this.checkBuffering();
+            } else fail('The fetch stopped (' + (sig || 'exit ' + code) + ')');
+        }
     });
     const req = { url: url, dir: dir, maxHeight: this.cfg.maxHeight, title: this.title, lease: this.opts.leaseFile };
     if (bySource) {
@@ -676,6 +1077,41 @@ function main() {
     d.start();
 }
 
-if (require.main === module) main();
+// vfd.js --someip-gen <catalog> <out.json> <keys JSON>: what the unit's catalog says of the audio
+// services, described by the firmware's own generator. The daemon's Audio asks for it in this child
+// because the catalog is 5 MB of JSON and the generator lives inside MainApp's bundle.
+function someipGen(catalog, out, keys) {
+    let want = [];
+    try { want = JSON.parse(keys) || []; } catch (e) { /* no keys */ }
+    const r = { info: {}, descs: {} };
+    try {
+        const db = JSON.parse(fs.readFileSync(catalog, 'utf8'));
+        const ifs = db.interfaces || {}, manifest = { proxies: {} };
+        r.db = String(db.version);
+        IFACES.forEach((i) => {
+            const name = Object.keys(ifs).filter((n) => ifs[n] && ifs[n].serviceId === i.serviceId)[0];
+            if (!name) return;
+            r.info[i.key] = { name: name, serviceId: i.serviceId, version: ifs[name].version, instances: (db.instanceIDs || {})[name] || null };
+            if (want.indexOf(i.key) >= 0) manifest.proxies[name] = i.proxy;
+        });
+        if (Object.keys(manifest.proxies).length) {
+            const gen = require('./oapgen').load('IFConfigGenerator').generate(db, manifest);
+            IFACES.forEach((i) => { if (r.info[i.key] && manifest.proxies[r.info[i.key].name]) r.descs[i.key] = gen[r.info[i.key].name] || null; });
+        }
+    } catch (e) {
+        r.error = String((e && e.message) || e).slice(0, 200);
+    }
+    try {
+        fs.writeFileSync(out, JSON.stringify(r), { mode: 0o600 });
+    } catch (e) {
+        r.error = 'out: ' + e.message;
+        console.error('someip-gen: ' + r.error);
+    }
+}
+
+if (require.main === module) {
+    if (process.argv[2] === '--someip-gen' && process.argv[3]) someipGen(process.argv[3], process.argv[4], process.argv[5] || '[]');
+    else main();
+}
 
 module.exports = { Daemon, streamFor, mediaUrlOk, loadConfig, VERSION };
